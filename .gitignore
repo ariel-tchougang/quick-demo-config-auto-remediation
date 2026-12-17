@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+# Written by the fake AWS CLI of the tests
+tests/fake_aws_calls.log
+# Proposals and design notes never go into Git (they live in ~/.claude/demo-proposals/)
+PROPOSITIONS.md

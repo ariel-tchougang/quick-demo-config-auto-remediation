@@ -1,0 +1,6 @@
+# Shell scripts must keep LF line ends, even on Windows (core.autocrlf=true): CRLF breaks them in CloudShell / Linux
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.yaml text eol=lf
+*.ps1 text eol=crlf

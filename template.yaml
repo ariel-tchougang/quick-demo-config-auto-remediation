@@ -1,0 +1,662 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  quick-demo-config-auto-remediation - The door that closes by itself. A security group of Example
+  Corp gets SSH opened to the world (0.0.0.0/0) by hand. Two robots close it: a fast robot
+  (EventBridge on the CloudTrail event + Lambda, seconds) and a compliance robot (AWS Config managed
+  rule restricted-ssh + automatic SSM remediation, minutes). The Config resource timeline keeps the
+  proof: who opened the door, when, and who closed it.
+
+# Nothing here runs or costs by the hour: no instance, no NAT, no endpoint. A security group alone
+# is enough for the demo (it is free), in a VPC of its own (also free) so that nothing else of the
+# account is touched.
+#
+# Safety: both robots act ONLY on the security group of this stack. The Config rule is scoped to
+# its ID, the Lambda ignores every other group, and both IAM roles may revoke rules of that group only.
+#
+# AWS Config constraint: one customer managed configuration recorder per account and per Region.
+# scripts/deploy.sh (.ps1) checks the account first and sets CreateRecorder / CreateTrail:
+#   CreateRecorder=true  -> this stack creates the recorder (security groups + compliance history only),
+#                           its delivery channel and an S3 bucket. Deleting the stack removes them.
+#   CreateRecorder=false -> the existing recorder is reused and left untouched (it must record
+#                           AWS::EC2::SecurityGroup, continuously).
+#   CreateTrail=true     -> EventBridge receives CloudTrail events only if a trail logs in the Region:
+#                           this stack creates a single-Region trail of management events.
+
+Parameters:
+  CreateRecorder:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'true'
+    Description: Create the AWS Config recorder, delivery channel and bucket (false = reuse the existing recorder)
+  CreateTrail:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Create a single-Region CloudTrail trail (only when no trail logs management events in this Region)
+  FastRobotState:
+    Type: String
+    AllowedValues: [ENABLED, DISABLED]
+    Default: ENABLED
+    Description: Initial state of the EventBridge rule of the fast robot (scripts/robot.sh switches it live)
+  WatchedPorts:
+    Type: String
+    Default: '22,3389'
+    AllowedPattern: '^[0-9]{1,5}(,[0-9]{1,5})*$'
+    Description: Ports the fast robot closes when they are open to 0.0.0.0/0 or ::/0 (comma separated)
+  NotificationEmail:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    Description: Optional e-mail address for the robots' messages (confirm the subscription before class)
+
+Conditions:
+  MakeRecorder: !Equals [!Ref CreateRecorder, 'true']
+  MakeTrail: !Equals [!Ref CreateTrail, 'true']
+  MakeBucket: !Or [!Condition MakeRecorder, !Condition MakeTrail]
+  HasEmail: !Not [!Equals [!Ref NotificationEmail, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------------------------
+  # The door: the back-office security group of Example Corp (the same situation as Lab 2)
+  # ---------------------------------------------------------------------------------------------
+  DemoVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.44.0.0/16
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vpc'
+
+  # Starts COMPLIANT: SSH only from the office network, HTTPS only from inside the VPC.
+  # 203.0.113.0/24 is a documentation range (RFC 5737): it stands for "the office VPN".
+  DoorSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-backoffice'
+      GroupDescription: Example Corp back-office - SSH from the office only
+      VpcId: !Ref DemoVpc
+      SecurityGroupIngress:
+        - Description: SSH from the office VPN (documentation range)
+          IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 203.0.113.0/24
+        - Description: HTTPS from inside the VPC
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 10.44.0.0/16
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-backoffice'
+
+  # ---------------------------------------------------------------------------------------------
+  # Where both robots report
+  # ---------------------------------------------------------------------------------------------
+  RobotsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-robots'
+      DisplayName: Self-closing door
+
+  RobotsEmail:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref RobotsTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # The compliance robot speaks through EventBridge (Config compliance change -> SNS)
+  RobotsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref RobotsTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EventBridgeComplianceRule
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref RobotsTopic
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt ComplianceNewsRule.Arn
+
+  # ---------------------------------------------------------------------------------------------
+  # Robot 1, the fast robot: EventBridge (CloudTrail event) -> Lambda, a few seconds
+  # ---------------------------------------------------------------------------------------------
+  FastRobotRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: close-the-door
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteItsOwnLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt FastRobotLogs.Arn
+              - Sid: ReadTheRules # Describe* actions do not support resource-level permissions
+                Effect: Allow
+                Action: ec2:DescribeSecurityGroupRules
+                Resource: '*'
+              - Sid: CloseThisDoorOnly
+                Effect: Allow
+                Action: ec2:RevokeSecurityGroupIngress
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${DoorSecurityGroup.GroupId}'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group-rule/*'
+              - Sid: Report
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref RobotsTopic
+
+  FastRobotLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-fast-robot'
+      RetentionInDays: 7
+
+  FastRobotFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-fast-robot'
+      Description: Closes SSH/RDP opened to the world on the demo security group, within seconds
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 30
+      Role: !GetAtt FastRobotRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref FastRobotLogs
+      Environment:
+        Variables:
+          SECURITY_GROUP_ID: !GetAtt DoorSecurityGroup.GroupId
+          WATCHED_PORTS: !Ref WatchedPorts
+          TOPIC_ARN: !Ref RobotsTopic
+      Code:
+        ZipFile: |
+          """The fast robot: closes the door within seconds.
+
+          EventBridge calls it for every AuthorizeSecurityGroupIngress or ModifySecurityGroupRules call
+          that CloudTrail records in this Region. It acts on the demo security group only: it reads the
+          rules of the group and revokes those that open a watched port (22, 3389) to 0.0.0.0/0 or ::/0.
+          """
+          import json
+          import os
+          from datetime import datetime, timezone
+
+          import boto3
+          from botocore.exceptions import ClientError
+
+          ec2 = boto3.client("ec2")
+          sns = boto3.client("sns")
+          WORLD = ("0.0.0.0/0", "::/0")
+          GONE = ("InvalidPermission.NotFound", "InvalidSecurityGroupRuleId.NotFound")
+
+
+          def watched_ports():
+              return [int(p) for p in os.environ.get("WATCHED_PORTS", "22").split(",") if p.strip()]
+
+
+          def find_group_id(params):
+              """groupId (AuthorizeSecurityGroupIngress) or GroupId (ModifySecurityGroupRules)."""
+              if isinstance(params, dict):
+                  for key, value in params.items():
+                      if key in ("groupId", "GroupId") and isinstance(value, str):
+                          return value
+                  params = list(params.values())
+              if isinstance(params, list):
+                  for item in params:
+                      found = find_group_id(item)
+                      if found:
+                          return found
+              return None
+
+
+          def opens_to_world(rule, ports):
+              if rule.get("IsEgress"):
+                  return False
+              if rule.get("CidrIpv4") not in WORLD and rule.get("CidrIpv6") not in WORLD:
+                  return False
+              protocol = str(rule.get("IpProtocol"))
+              if protocol == "-1":  # all traffic, all ports
+                  return True
+              if protocol not in ("tcp", "udp", "6", "17"):
+                  return False
+              low, high = rule.get("FromPort", -1), rule.get("ToPort", -1)
+              return any(low <= port <= high for port in ports)
+
+
+          def describe(rule):
+              source = rule.get("CidrIpv4") or rule.get("CidrIpv6")
+              if str(rule.get("IpProtocol")) == "-1":
+                  return f"{rule['SecurityGroupRuleId']} all traffic from {source}"
+              ports = rule.get("FromPort")
+              if rule.get("ToPort") != ports:
+                  ports = f"{ports}-{rule.get('ToPort')}"
+              return f"{rule['SecurityGroupRuleId']} {rule.get('IpProtocol')} {ports} from {source}"
+
+
+          def seconds_since(event_time):
+              try:
+                  opened = datetime.strptime(event_time, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+              except (TypeError, ValueError):
+                  return None
+              return max(0, round((datetime.now(timezone.utc) - opened).total_seconds()))
+
+
+          def report(result):
+              print(json.dumps(result))  # one line in CloudWatch Logs, easy to read and to query
+              return result
+
+
+          def handler(event, context):
+              detail = event.get("detail") or {}
+              target = os.environ["SECURITY_GROUP_ID"]
+              group_id = find_group_id(detail.get("requestParameters"))
+              base = {"robot": "fast", "eventName": detail.get("eventName"), "groupId": group_id}
+              if detail.get("errorCode"):
+                  return report({**base, "action": "ignored", "reason": "the call failed: " + detail["errorCode"]})
+              if group_id != target:
+                  return report({**base, "action": "ignored", "reason": "not the demo security group"})
+
+              ports = watched_ports()
+              rules = []
+              pages = ec2.get_paginator("describe_security_group_rules").paginate(
+                  Filters=[{"Name": "group-id", "Values": [target]}])
+              for page in pages:
+                  rules += [r for r in page["SecurityGroupRules"] if opens_to_world(r, ports)]
+              if not rules:
+                  return report({**base, "action": "nothing to close", "watchedPorts": ports})
+
+              try:
+                  ec2.revoke_security_group_ingress(
+                      GroupId=target, SecurityGroupRuleIds=[r["SecurityGroupRuleId"] for r in rules])
+              except ClientError as error:
+                  if error.response["Error"]["Code"] not in GONE:
+                      raise
+                  return report({**base, "action": "already closed", "rules": [describe(r) for r in rules]})
+
+              seconds = seconds_since(detail.get("eventTime"))
+              who = (detail.get("userIdentity") or {}).get("arn", "unknown")
+              later = f"{seconds} s after it was opened" if seconds is not None else "now"
+              result = {**base, "action": "closed", "rules": [describe(r) for r in rules],
+                        "openedBy": who, "sourceIp": detail.get("sourceIPAddress"),
+                        "openedAt": detail.get("eventTime"), "secondsOpen": seconds}
+              lines = [
+                  "The fast robot closed the door.",
+                  "",
+                  f"Security group:  {target}",
+                  "Rules removed:   " + "\n                 ".join(result["rules"]),
+                  f"Opened by:       {who}",
+                  f"From:            {detail.get('sourceIPAddress')}",
+                  f"Opened at:       {detail.get('eventTime')} (CloudTrail eventTime)",
+                  f"Closed:          {later}",
+                  f"Seen by:         Amazon EventBridge, CloudTrail event {detail.get('eventName')}",
+              ]
+              topic = os.environ.get("TOPIC_ARN")
+              if topic:
+                  sns.publish(TopicArn=topic, Subject=f"[fast robot] Door closed on {target}, {later}"[:100],
+                              Message="\n".join(lines))
+              return report(result)
+
+  # Write calls only: a rule in the default ENABLED state receives the mutating management events
+  # of every trail that logs in this Region. The Lambda filters on the security group itself
+  # (ModifySecurityGroupRules puts the group ID elsewhere than AuthorizeSecurityGroupIngress).
+  FastRobotRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${AWS::StackName}-fast-robot'
+      Description: Someone added or changed an inbound rule of a security group -> the fast robot checks it
+      State: !Ref FastRobotState
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName: [AuthorizeSecurityGroupIngress, ModifySecurityGroupRules]
+      Targets:
+        - Id: fast-robot
+          Arn: !GetAtt FastRobotFunction.Arn
+
+  FastRobotPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref FastRobotFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt FastRobotRule.Arn
+
+  # ---------------------------------------------------------------------------------------------
+  # Robot 2, the compliance robot: AWS Config managed rule + automatic SSM remediation, minutes
+  # ---------------------------------------------------------------------------------------------
+  # restricted-ssh: rule identifier INCOMING_SSH_DISABLED, configuration changes and periodic.
+  # Scoped to the demo security group only: the remediation below must never touch another group.
+  RestrictedSshRule:
+    Type: AWS::Config::ConfigRule
+    Metadata:
+      # Creates the rule after the recorder and its channel when this stack creates them
+      WaitFor: !If [MakeRecorder, !Ref ConfigDeliveryChannel, !Ref 'AWS::NoValue']
+    Properties:
+      ConfigRuleName: !Sub '${AWS::StackName}-restricted-ssh'
+      Description: >-
+        Managed rule restricted-ssh (INCOMING_SSH_DISABLED) on the demo security group only:
+        NON_COMPLIANT when SSH is open to 0.0.0.0/0 or ::/0
+      Scope:
+        ComplianceResourceTypes: [AWS::EC2::SecurityGroup]
+        ComplianceResourceId: !GetAtt DoorSecurityGroup.GroupId
+      Source:
+        Owner: AWS
+        SourceIdentifier: INCOMING_SSH_DISABLED
+
+  # The role that SSM Automation assumes to run the runbook (permissions from the runbook page)
+  RemediationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ssm.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: remove-unrestricted-ingress
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: RunTheAutomation
+                Effect: Allow
+                Action: [ssm:StartAutomationExecution, ssm:GetAutomationExecution]
+                Resource: '*'
+              - Sid: ReadTheGroup
+                Effect: Allow
+                Action: ec2:DescribeSecurityGroups
+                Resource: '*'
+              - Sid: CloseThisDoorOnly
+                Effect: Allow
+                Action: ec2:RevokeSecurityGroupIngress
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${DoorSecurityGroup.GroupId}'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group-rule/*'
+
+  # AWSConfigRemediation-RemoveUnrestrictedSourceIngressRules removes every inbound rule of the
+  # group whose source is 0.0.0.0/0 or ::/0 (any port). The legitimate rules (office, VPC) stay.
+  # Not AWS-DisablePublicAccessForSecurityGroup: its page says it fails with InvalidPermission.NotFound
+  # for a group of a non-default VPC that does not have the four open patterns, which is our case.
+  RestrictedSshRemediation:
+    Type: AWS::Config::RemediationConfiguration
+    Properties:
+      ConfigRuleName: !Ref RestrictedSshRule
+      ResourceType: AWS::EC2::SecurityGroup
+      TargetType: SSM_DOCUMENT
+      TargetId: AWSConfigRemediation-RemoveUnrestrictedSourceIngressRules
+      Automatic: true
+      MaximumAutomaticAttempts: 3
+      RetryAttemptSeconds: 60
+      Parameters:
+        AutomationAssumeRole:
+          StaticValue:
+            Values: [!GetAtt RemediationRole.Arn]
+        SecurityGroupId:
+          ResourceValue:
+            Value: RESOURCE_ID
+
+  # The compliance robot's messages: Config compliance change -> the same SNS topic
+  ComplianceNewsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${AWS::StackName}-compliance-news'
+      Description: The demo Config rule changed its verdict -> e-mail
+      EventPattern:
+        source: [aws.config]
+        detail-type: [Config Rules Compliance Change]
+        detail:
+          messageType: [ComplianceChangeNotification]
+          configRuleName: [!Sub '${AWS::StackName}-restricted-ssh']
+      Targets:
+        - Id: robots-topic
+          Arn: !Ref RobotsTopic
+          InputTransformer:
+            InputPathsMap:
+              rule: $.detail.configRuleName
+              resource: $.detail.resourceId
+              verdict: $.detail.newEvaluationResult.complianceType
+              time: $.detail.notificationCreationTime
+            InputTemplate: '"[compliance robot] <resource> is now <verdict> for the AWS Config rule <rule> (<time>). Automatic remediation: AWSConfigRemediation-RemoveUnrestrictedSourceIngressRules."'
+
+  # ---------------------------------------------------------------------------------------------
+  # Only when the account has no recorder / no trail in this Region (see the header)
+  # ---------------------------------------------------------------------------------------------
+  # Kept when the stack is deleted (Retain): Config and CloudTrail may still write a last file while
+  # the stack deletes them. scripts/cleanup.sh (.ps1) empties and deletes it afterwards.
+  EvidenceBucket:
+    Type: AWS::S3::Bucket
+    Condition: MakeBucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: demo-files-expire
+            Status: Enabled
+            ExpirationInDays: 7
+
+  # Statements from the AWS Config and AWS CloudTrail documentation (bucket policy pages)
+  EvidenceBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: MakeBucket
+    Properties:
+      Bucket: !Ref EvidenceBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt EvidenceBucket.Arn
+              - !Sub '${EvidenceBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+          - !If
+            - MakeRecorder
+            - Sid: AWSConfigBucketPermissionsCheck
+              Effect: Allow
+              Principal:
+                Service: config.amazonaws.com
+              Action: [s3:GetBucketAcl, s3:ListBucket]
+              Resource: !GetAtt EvidenceBucket.Arn
+              Condition:
+                StringEquals:
+                  AWS:SourceAccount: !Ref AWS::AccountId
+            - !Ref AWS::NoValue
+          - !If
+            - MakeRecorder
+            - Sid: AWSConfigBucketDelivery
+              Effect: Allow
+              Principal:
+                Service: config.amazonaws.com
+              Action: s3:PutObject
+              Resource: !Sub '${EvidenceBucket.Arn}/AWSLogs/${AWS::AccountId}/Config/*'
+              Condition:
+                StringEquals:
+                  s3:x-amz-acl: bucket-owner-full-control
+                  AWS:SourceAccount: !Ref AWS::AccountId
+            - !Ref AWS::NoValue
+          - !If
+            - MakeTrail
+            - Sid: AWSCloudTrailAclCheck
+              Effect: Allow
+              Principal:
+                Service: cloudtrail.amazonaws.com
+              Action: s3:GetBucketAcl
+              Resource: !GetAtt EvidenceBucket.Arn
+              Condition:
+                StringEquals:
+                  aws:SourceArn: !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-management-events'
+            - !Ref AWS::NoValue
+          - !If
+            - MakeTrail
+            - Sid: AWSCloudTrailWrite
+              Effect: Allow
+              Principal:
+                Service: cloudtrail.amazonaws.com
+              Action: s3:PutObject
+              Resource: !Sub '${EvidenceBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+              Condition:
+                StringEquals:
+                  s3:x-amz-acl: bucket-owner-full-control
+                  aws:SourceArn: !Sub 'arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-management-events'
+            - !Ref AWS::NoValue
+
+  # The recorder's role: the AWS managed policy for reading the configurations + delivery to the bucket
+  ConfigRecorderRole:
+    Type: AWS::IAM::Role
+    Condition: MakeRecorder
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: config.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWS_ConfigRole'
+      Policies:
+        - PolicyName: deliver-to-the-evidence-bucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetBucketAcl, s3:ListBucket]
+                Resource: !GetAtt EvidenceBucket.Arn
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${EvidenceBucket.Arn}/AWSLogs/${AWS::AccountId}/Config/*'
+                Condition:
+                  StringEquals:
+                    s3:x-amz-acl: bucket-owner-full-control
+
+  # Records only what the demo needs, continuously: the security groups of the Region and the
+  # compliance history (without AWS::Config::ResourceCompliance the timeline shows no compliance event)
+  ConfigRecorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Condition: MakeRecorder
+    Properties:
+      Name: default
+      RoleARN: !GetAtt ConfigRecorderRole.Arn
+      RecordingGroup:
+        AllSupported: false
+        IncludeGlobalResourceTypes: false
+        RecordingStrategy:
+          UseOnly: INCLUSION_BY_RESOURCE_TYPES
+        ResourceTypes:
+          - AWS::EC2::SecurityGroup
+          - AWS::Config::ResourceCompliance
+      RecordingMode:
+        RecordingFrequency: CONTINUOUS
+
+  # A delivery channel needs an existing recorder; CloudFormation starts the recorder once it exists
+  ConfigDeliveryChannel:
+    Type: AWS::Config::DeliveryChannel
+    Condition: MakeRecorder
+    DependsOn: [ConfigRecorder, EvidenceBucketPolicy]
+    Properties:
+      Name: default
+      S3BucketName: !Ref EvidenceBucket
+
+  # EventBridge receives "AWS API Call via CloudTrail" events only when a trail logs in the Region
+  ManagementTrail:
+    Type: AWS::CloudTrail::Trail
+    Condition: MakeTrail
+    DependsOn: EvidenceBucketPolicy
+    Properties:
+      TrailName: !Sub '${AWS::StackName}-management-events'
+      S3BucketName: !Ref EvidenceBucket
+      IsLogging: true
+      IsMultiRegionTrail: false
+      IncludeGlobalServiceEvents: false
+      EnableLogFileValidation: true
+
+  # ---------------------------------------------------------------------------------------------
+  # Everything of the demo in one place (the deploy script tags the stack, the tag propagates)
+  # ---------------------------------------------------------------------------------------------
+  DemoResourceGroup:
+    Type: AWS::ResourceGroups::Group
+    Properties:
+      Name: !Ref AWS::StackName
+      Description: Every resource of quick-demo-config-auto-remediation tagged Application
+      ResourceQuery:
+        Type: TAG_FILTERS_1_0
+        Query:
+          ResourceTypeFilters: [AWS::AllSupported]
+          TagFilters:
+            - Key: Application
+              Values: [quick-demo-config-auto-remediation]
+
+Outputs:
+  SecurityGroupId:
+    Description: The door
+    Value: !GetAtt DoorSecurityGroup.GroupId
+  SecurityGroupName:
+    Value: !Sub '${AWS::StackName}-backoffice'
+  VpcId:
+    Value: !Ref DemoVpc
+  FastRobotRuleName:
+    Description: EventBridge rule of the fast robot (scripts/robot.sh on|off)
+    Value: !Ref FastRobotRule
+  FastRobotFunctionName:
+    Value: !Ref FastRobotFunction
+  FastRobotLogGroup:
+    Value: !Ref FastRobotLogs
+  ConfigRuleName:
+    Value: !Ref RestrictedSshRule
+  RemediationDocument:
+    Value: AWSConfigRemediation-RemoveUnrestrictedSourceIngressRules
+  RemediationRoleArn:
+    Value: !GetAtt RemediationRole.Arn
+  TopicArn:
+    Value: !Ref RobotsTopic
+  RecorderCreatedByStack:
+    Value: !Ref CreateRecorder
+  TrailCreatedByStack:
+    Value: !Ref CreateTrail
+  EvidenceBucketName:
+    Condition: MakeBucket
+    Description: Retained on stack deletion, emptied and deleted by scripts/cleanup.sh
+    Value: !Ref EvidenceBucket
